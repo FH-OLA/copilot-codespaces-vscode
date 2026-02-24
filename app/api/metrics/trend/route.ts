@@ -1,78 +1,56 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { Prisma } from '@prisma/client'
 import { prisma } from '@/lib/prisma'
-import { getAhtTargets } from '@/lib/aht'
+import { ahtJoins, ahtCoalesce } from '@/lib/aht-sql'
 
-const DEFAULT_AHT = parseInt(process.env.DEFAULT_AHT ?? '30', 10)
-
-function resolveAhtSync(
-  category: string | null,
-  workstream: string | null,
-  targets: Array<{ category: string; workstream: string | null; aht_minutes: number }>
-): number {
-  if (!category) return DEFAULT_AHT
-
-  if (workstream) {
-    const exact = targets.find(
-      (t) =>
-        t.category.toLowerCase() === category.toLowerCase() &&
-        t.workstream?.toLowerCase() === workstream.toLowerCase()
-    )
-    if (exact) return exact.aht_minutes
-  }
-
-  const catOnly = targets.find(
-    (t) => t.category.toLowerCase() === category.toLowerCase() && !t.workstream
-  )
-  if (catOnly) return catOnly.aht_minutes
-
-  return DEFAULT_AHT
+type TrendRow = {
+  completed_date: string  // YYYY-MM-DD
+  cases:          number
+  weighted_minutes: number
 }
 
 export async function GET(req: NextRequest) {
   const { searchParams } = new URL(req.url)
   const days = Math.min(parseInt(searchParams.get('days') ?? '30', 10), 365)
 
-  const since = new Date()
-  since.setUTCDate(since.getUTCDate() - days)
-  since.setUTCHours(0, 0, 0, 0)
+  // Compute inclusive UTC date boundaries
+  const endDate   = new Date()
+  endDate.setUTCHours(0, 0, 0, 0)
+  const startDate = new Date(endDate)
+  startDate.setUTCDate(startDate.getUTCDate() - (days - 1))
 
-  const [events, targets] = await Promise.all([
-    prisma.caseEvent.findMany({
-      where: { completed_date: { gte: since } },
-      select: {
-        category: true,
-        workstream: true,
-        completed_date: true,
-      },
-      orderBy: { completed_date: 'asc' },
-    }),
-    getAhtTargets(),
-  ])
+  const startStr = startDate.toISOString().slice(0, 10)
+  const endStr   = endDate.toISOString().slice(0, 10)
 
-  // Group by date
-  const byDate: Record<string, { cases: number; weighted_minutes: number }> = {}
+  // Aggregate directly in SQL with AHT resolved via LATERAL JOINs
+  const rows = await prisma.$queryRaw<TrendRow[]>`
+    SELECT
+      ce.completed_date::text                AS completed_date,
+      COUNT(*)::int                          AS cases,
+      SUM(${ahtCoalesce})::int               AS weighted_minutes
+    FROM case_events ce
+    ${ahtJoins}
+    WHERE ce.completed_date >= ${startStr}::date
+      AND ce.completed_date <= ${endStr}::date
+    GROUP BY ce.completed_date
+    ORDER BY ce.completed_date ASC
+  `
 
-  for (const ev of events) {
-    const dateKey = ev.completed_date.toISOString().split('T')[0]
-    if (!byDate[dateKey]) byDate[dateKey] = { cases: 0, weighted_minutes: 0 }
-    byDate[dateKey].cases++
-    byDate[dateKey].weighted_minutes += resolveAhtSync(ev.category, ev.workstream, targets)
-  }
+  // Index by date for O(1) lookup during gap-fill
+  const byDate = new Map(rows.map((r) => [r.completed_date, r]))
 
-  // Fill in missing dates with zeros
-  const trend = []
-  const cursor = new Date(since)
-  const now = new Date()
-  now.setUTCHours(0, 0, 0, 0)
-
-  while (cursor <= now) {
-    const dateKey = cursor.toISOString().split('T')[0]
+  // Zero-fill every calendar day in the window
+  const trend: Array<{ date: string; cases: number; weighted_minutes: number }> = []
+  const cur = new Date(startDate)
+  while (cur <= endDate) {
+    const date = cur.toISOString().slice(0, 10)
+    const row  = byDate.get(date)
     trend.push({
-      date: dateKey,
-      cases: byDate[dateKey]?.cases ?? 0,
-      weighted_minutes: byDate[dateKey]?.weighted_minutes ?? 0,
+      date,
+      cases:            row ? Number(row.cases)            : 0,
+      weighted_minutes: row ? Number(row.weighted_minutes) : 0,
     })
-    cursor.setUTCDate(cursor.getUTCDate() + 1)
+    cur.setUTCDate(cur.getUTCDate() + 1)
   }
 
   return NextResponse.json(trend)

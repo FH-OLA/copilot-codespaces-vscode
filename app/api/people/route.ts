@@ -1,98 +1,54 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { Prisma } from '@prisma/client'
 import { prisma } from '@/lib/prisma'
-import { getAhtTargets } from '@/lib/aht'
+import { ahtJoins, ahtCoalesce } from '@/lib/aht-sql'
 
-const DEFAULT_AHT = parseInt(process.env.DEFAULT_AHT ?? '30', 10)
-
-function resolveAhtSync(
-  category: string | null,
-  workstream: string | null,
-  targets: Array<{ category: string; workstream: string | null; aht_minutes: number }>
-): number {
-  if (!category) return DEFAULT_AHT
-
-  if (workstream) {
-    const exact = targets.find(
-      (t) =>
-        t.category.toLowerCase() === category.toLowerCase() &&
-        t.workstream?.toLowerCase() === workstream.toLowerCase()
-    )
-    if (exact) return exact.aht_minutes
-  }
-
-  const catOnly = targets.find(
-    (t) => t.category.toLowerCase() === category.toLowerCase() && !t.workstream
-  )
-  if (catOnly) return catOnly.aht_minutes
-
-  return DEFAULT_AHT
+type PersonRow = {
+  colleague:              string
+  submitter_email:        string | null
+  total_cases:            number
+  total_weighted_minutes: number
+  last_active:            string  // YYYY-MM-DD
 }
 
 export async function GET(req: NextRequest) {
-  const { searchParams } = new URL(req.url)
-  const from = searchParams.get('from')
-  const to = searchParams.get('to')
+  const sp = new URL(req.url).searchParams
 
-  const where: { completed_date?: { gte?: Date; lte?: Date }; colleague?: { not: null } } = {
-    colleague: { not: null },
-  }
+  const fromParam = sp.get('from')
+  const toParam   = sp.get('to')
 
-  if (from || to) {
-    where.completed_date = {}
-    if (from) where.completed_date.gte = new Date(from)
-    if (to) where.completed_date.lte = new Date(to)
-  }
+  // colleague IS NOT NULL is always required
+  const conditions: Prisma.Sql[] = [
+    Prisma.sql`ce.colleague IS NOT NULL`,
+  ]
 
-  const [events, targets] = await Promise.all([
-    prisma.caseEvent.findMany({
-      where,
-      select: {
-        colleague: true,
-        submitter_email: true,
-        category: true,
-        workstream: true,
-        completed_date: true,
-      },
-    }),
-    getAhtTargets(),
-  ])
+  if (fromParam) conditions.push(Prisma.sql`ce.completed_date >= ${fromParam}::date`)
+  if (toParam)   conditions.push(Prisma.sql`ce.completed_date <= ${toParam}::date`)
 
-  const people: Record<
-    string,
-    {
-      colleague: string
-      email: string | null
-      total_cases: number
-      total_weighted_minutes: number
-      last_active: string
-    }
-  > = {}
+  const whereClause = Prisma.sql`WHERE ${Prisma.join(conditions, ' AND ')}`
 
-  for (const ev of events) {
-    if (!ev.colleague) continue
-    const aht = resolveAhtSync(ev.category, ev.workstream, targets)
-    const dateKey = ev.completed_date.toISOString().split('T')[0]
+  // GROUP BY colleague – AHT resolved per-row by LATERAL JOINs, then summed
+  const rows = await prisma.$queryRaw<PersonRow[]>`
+    SELECT
+      ce.colleague,
+      MAX(ce.submitter_email)       AS submitter_email,
+      COUNT(*)::int                 AS total_cases,
+      SUM(${ahtCoalesce})::int      AS total_weighted_minutes,
+      MAX(ce.completed_date)::text  AS last_active
+    FROM case_events ce
+    ${ahtJoins}
+    ${whereClause}
+    GROUP BY ce.colleague
+    ORDER BY total_weighted_minutes DESC
+  `
 
-    if (!people[ev.colleague]) {
-      people[ev.colleague] = {
-        colleague: ev.colleague,
-        email: ev.submitter_email,
-        total_cases: 0,
-        total_weighted_minutes: 0,
-        last_active: dateKey,
-      }
-    }
-
-    people[ev.colleague].total_cases++
-    people[ev.colleague].total_weighted_minutes += aht
-    if (dateKey > people[ev.colleague].last_active) {
-      people[ev.colleague].last_active = dateKey
-    }
-  }
-
-  const list = Object.values(people).sort(
-    (a, b) => b.total_weighted_minutes - a.total_weighted_minutes
-  )
+  const list = rows.map((r) => ({
+    colleague:              r.colleague,
+    email:                  r.submitter_email,
+    total_cases:            Number(r.total_cases),
+    total_weighted_minutes: Number(r.total_weighted_minutes),
+    last_active:            r.last_active,
+  }))
 
   return NextResponse.json(list)
 }

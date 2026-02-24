@@ -27,49 +27,39 @@ function defaultDateRange() {
   }
 }
 
-interface Summary {
-  total_cases: number
-  total_weighted_minutes: number
-  total_weighted_hours: number
-  top_colleagues: Array<{ name: string; minutes: number }>
-  category_breakdown: Array<{ category: string; count: number; minutes: number }>
-}
-
-interface TrendDay {
-  date: string
-  cases: number
-  weighted_minutes: number
+// Mirrors the /api/metrics/summary response shape
+interface MetricsSummary {
+  totals: {
+    total_cases:            number
+    unique_colleagues:      number
+    total_weighted_minutes: number
+    total_weighted_hours:   number
+  }
+  weighted_minutes_by_colleague: Array<{ id: string; name: string; weighted_minutes: number }>
+  by_category: Array<{ category: string; cases: number; weighted_minutes: number }>
+  unmapped_aht_count: number
+  daily_trend: Array<{ date: string; cases: number; weighted_minutes: number }>
 }
 
 export default function HomePage() {
-  const [range, setRange] = useState(defaultDateRange)
-  const [summary, setSummary] = useState<Summary | null>(null)
-  const [trend, setTrend] = useState<TrendDay[]>([])
+  const [range, setRange]     = useState(defaultDateRange)
+  const [data, setData]       = useState<MetricsSummary | null>(null)
   const [loading, setLoading] = useState(true)
 
   const fetchData = useCallback(async () => {
     setLoading(true)
     try {
-      const [summaryRes, trendRes] = await Promise.all([
-        fetch(`/api/metrics/summary?from=${range.from}&to=${range.to}`),
-        fetch(`/api/metrics/trend?days=30`),
-      ])
-      const [summaryData, trendData] = await Promise.all([
-        summaryRes.json(),
-        trendRes.json(),
-      ])
-      setSummary(summaryData)
-      setTrend(trendData)
+      const res = await fetch(`/api/metrics/summary?from=${range.from}&to=${range.to}`)
+      if (res.ok) setData(await res.json())
     } finally {
       setLoading(false)
     }
   }, [range.from, range.to])
 
-  useEffect(() => {
-    fetchData()
-  }, [fetchData])
+  useEffect(() => { fetchData() }, [fetchData])
 
-  const activeDays = trend.filter((d) => d.cases > 0).length
+  const trend         = data?.daily_trend ?? []
+  const activeDays    = trend.filter((d) => d.cases > 0).length
   const avgDailyCases = activeDays > 0
     ? Math.round(trend.reduce((s, d) => s + d.cases, 0) / activeDays)
     : 0
@@ -89,49 +79,63 @@ export default function HomePage() {
         />
       </div>
 
-      {/* Stats */}
+      {/* Stat cards */}
       {loading ? (
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
           {[...Array(4)].map((_, i) => (
             <div key={i} className="h-28 bg-slate-200 rounded-xl animate-pulse" />
           ))}
         </div>
-      ) : summary ? (
+      ) : data ? (
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
           <StatCard
             title="Total Cases"
-            value={summary.total_cases}
+            value={data.totals.total_cases}
             subtitle={`${range.from} to ${range.to}`}
             accent="blue"
           />
           <StatCard
             title="Weighted Hours"
-            value={summary.total_weighted_hours.toLocaleString()}
+            value={data.totals.total_weighted_hours.toLocaleString()}
             subtitle="Based on AHT targets"
             accent="green"
           />
           <StatCard
             title="Weighted Minutes"
-            value={summary.total_weighted_minutes.toLocaleString()}
+            value={data.totals.total_weighted_minutes.toLocaleString()}
             accent="purple"
           />
           <StatCard
             title="Avg Daily Cases"
             value={avgDailyCases}
-            subtitle="Last 30 days (active days only)"
+            subtitle="Active days only"
             accent="amber"
           />
         </div>
       ) : null}
 
-      {/* Trend chart */}
+      {/* AHT unmapped warning */}
+      {data && data.unmapped_aht_count > 0 && (
+        <div className="bg-amber-50 border border-amber-200 rounded-xl px-5 py-3 text-sm text-amber-800 flex items-center gap-2">
+          <span className="font-semibold">{data.unmapped_aht_count}</span>
+          {data.unmapped_aht_count !== 1 ? ' cases' : ' case'} used the fallback AHT
+          (no matching target found).{' '}
+          <Link href="/admin/aht" className="underline font-medium">
+            Configure AHT targets →
+          </Link>
+        </div>
+      )}
+
+      {/* Daily trend chart */}
       <div className="bg-white rounded-xl shadow-sm p-6">
-        <h2 className="text-lg font-semibold text-slate-800 mb-4">Daily Case Trend (last 30 days)</h2>
+        <h2 className="text-lg font-semibold text-slate-800 mb-4">
+          Daily Case Trend ({range.from} → {range.to})
+        </h2>
         <ResponsiveContainer width="100%" height={280}>
           <AreaChart data={trend} margin={{ top: 4, right: 16, left: 0, bottom: 0 }}>
             <defs>
               <linearGradient id="casesGrad" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="5%" stopColor="#3b82f6" stopOpacity={0.25} />
+                <stop offset="5%"  stopColor="#3b82f6" stopOpacity={0.25} />
                 <stop offset="95%" stopColor="#3b82f6" stopOpacity={0} />
               </linearGradient>
             </defs>
@@ -144,10 +148,7 @@ export default function HomePage() {
             />
             <YAxis tick={{ fontSize: 11 }} />
             <Tooltip
-              formatter={(value, name) => [
-                value,
-                name === 'cases' ? 'Cases' : 'Weighted Minutes',
-              ]}
+              formatter={(value, name) => [value, name === 'cases' ? 'Cases' : 'Weighted Min']}
               labelFormatter={(l) => `Date: ${l}`}
             />
             <Area
@@ -164,12 +165,12 @@ export default function HomePage() {
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* Category breakdown */}
-        {summary && summary.category_breakdown.length > 0 && (
+        {data && data.by_category.length > 0 && (
           <div className="bg-white rounded-xl shadow-sm p-6">
             <h2 className="text-lg font-semibold text-slate-800 mb-4">By Category</h2>
             <ResponsiveContainer width="100%" height={260}>
               <BarChart
-                data={summary.category_breakdown.slice(0, 10)}
+                data={data.by_category.slice(0, 10)}
                 layout="vertical"
                 margin={{ left: 8, right: 16, top: 4, bottom: 4 }}
               >
@@ -181,32 +182,44 @@ export default function HomePage() {
                   width={120}
                   tick={{ fontSize: 11 }}
                 />
-                <Tooltip formatter={(v) => [v, 'Weighted Minutes']} />
+                <Tooltip
+                  formatter={(v, n) => [
+                    v,
+                    n === 'weighted_minutes' ? 'Weighted Min' : 'Cases',
+                  ]}
+                />
                 <Legend />
-                <Bar dataKey="minutes" name="Weighted Minutes" fill="#8b5cf6" radius={[0, 4, 4, 0]} />
+                <Bar
+                  dataKey="weighted_minutes"
+                  name="Weighted Min"
+                  fill="#8b5cf6"
+                  radius={[0, 4, 4, 0]}
+                />
               </BarChart>
             </ResponsiveContainer>
           </div>
         )}
 
         {/* Top colleagues */}
-        {summary && summary.top_colleagues.length > 0 && (
+        {data && data.weighted_minutes_by_colleague.length > 0 && (
           <div className="bg-white rounded-xl shadow-sm p-6">
             <h2 className="text-lg font-semibold text-slate-800 mb-4">Top 10 Colleagues</h2>
             <div className="space-y-2">
-              {summary.top_colleagues.map((c, i) => {
-                const maxMinutes = summary.top_colleagues[0].minutes
-                const pct = Math.round((c.minutes / maxMinutes) * 100)
+              {data.weighted_minutes_by_colleague.slice(0, 10).map((c, i) => {
+                const max = data.weighted_minutes_by_colleague[0].weighted_minutes
+                const pct = max > 0 ? Math.round((c.weighted_minutes / max) * 100) : 0
                 return (
                   <div key={c.name}>
                     <div className="flex justify-between text-sm mb-0.5">
                       <Link
-                        href={`/people/${encodeURIComponent(c.name)}`}
+                        href={`/people/${c.id}`}
                         className="font-medium text-blue-600 hover:underline truncate max-w-[60%]"
                       >
                         {i + 1}. {c.name}
                       </Link>
-                      <span className="text-slate-500 text-xs">{c.minutes.toLocaleString()} min</span>
+                      <span className="text-slate-500 text-xs">
+                        {c.weighted_minutes.toLocaleString()} min
+                      </span>
                     </div>
                     <div className="h-2 bg-slate-100 rounded-full overflow-hidden">
                       <div
@@ -222,15 +235,13 @@ export default function HomePage() {
         )}
       </div>
 
-      {summary && summary.total_cases === 0 && !loading && (
+      {data && data.totals.total_cases === 0 && !loading && (
         <div className="bg-amber-50 border border-amber-200 rounded-xl p-8 text-center">
           <p className="text-amber-800 font-medium">No data in this date range.</p>
           <p className="text-amber-600 text-sm mt-1">
             Upload an Excel file via{' '}
-            <Link href="/admin/uploads" className="underline">
-              Admin &rarr; Uploads
-            </Link>{' '}
-            to get started.
+            <Link href="/admin/uploads" className="underline">Admin → Uploads</Link>
+            {' '}to get started.
           </p>
         </div>
       )}
