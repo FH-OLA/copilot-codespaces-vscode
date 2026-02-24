@@ -13,19 +13,32 @@ interface Upload {
   rows_failed: number
 }
 
+interface UploadResult {
+  upload: Upload
+  summary: {
+    rows_total: number
+    rows_inserted: number
+    rows_skipped_duplicates: number
+    rows_failed: number
+  }
+  row_errors: string[]
+}
+
 export default function UploadsPage() {
   const [uploads, setUploads] = useState<Upload[]>([])
   const [uploading, setUploading] = useState(false)
-  const [message, setMessage] = useState<{ type: 'success' | 'error' | 'warning'; text: string } | null>(null)
+  const [lastResult, setLastResult] = useState<UploadResult | null>(null)
+  const [alert, setAlert] = useState<{
+    type: 'success' | 'error' | 'warning'
+    text: string
+  } | null>(null)
+  const [errorsExpanded, setErrorsExpanded] = useState(false)
   const [dragOver, setDragOver] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
 
   const fetchUploads = useCallback(async () => {
     const res = await fetch('/api/uploads')
-    if (res.ok) {
-      const data = await res.json()
-      setUploads(data)
-    }
+    if (res.ok) setUploads(await res.json())
   }, [])
 
   useEffect(() => {
@@ -34,12 +47,14 @@ export default function UploadsPage() {
 
   async function handleFile(file: File) {
     if (!file.name.endsWith('.xlsx') && !file.name.endsWith('.xls')) {
-      setMessage({ type: 'error', text: 'Only .xlsx or .xls files are supported.' })
+      setAlert({ type: 'error', text: 'Only .xlsx or .xls files are supported.' })
       return
     }
 
     setUploading(true)
-    setMessage(null)
+    setAlert(null)
+    setLastResult(null)
+    setErrorsExpanded(false)
 
     const fd = new FormData()
     fd.append('file', file)
@@ -49,19 +64,21 @@ export default function UploadsPage() {
       const data = await res.json()
 
       if (res.status === 409) {
-        setMessage({ type: 'warning', text: data.message ?? 'Duplicate file – already imported.' })
+        setAlert({ type: 'warning', text: data.message ?? 'Duplicate file – already imported.' })
       } else if (!res.ok) {
-        setMessage({ type: 'error', text: data.error ?? 'Upload failed.' })
+        setAlert({ type: 'error', text: data.error ?? 'Upload failed.' })
       } else {
-        const u: Upload = data.upload
-        setMessage({
-          type: 'success',
-          text: `Imported "${u.filename}": ${u.rows_inserted} inserted, ${u.rows_skipped_duplicates} duplicates skipped, ${u.rows_failed} failed.`,
+        const result = data as UploadResult
+        setLastResult(result)
+        const { rows_inserted, rows_skipped_duplicates, rows_failed } = result.summary
+        setAlert({
+          type: rows_failed > 0 ? 'warning' : 'success',
+          text: `"${result.upload.filename}" processed: ${rows_inserted} inserted, ${rows_skipped_duplicates} duplicate${rows_skipped_duplicates !== 1 ? 's' : ''} skipped, ${rows_failed} failed.`,
         })
         fetchUploads()
       }
     } catch {
-      setMessage({ type: 'error', text: 'Network error – upload failed.' })
+      setAlert({ type: 'error', text: 'Network error – upload failed.' })
     } finally {
       setUploading(false)
       if (fileInputRef.current) fileInputRef.current.value = ''
@@ -80,7 +97,7 @@ export default function UploadsPage() {
     if (file) handleFile(file)
   }
 
-  const msgColors = {
+  const alertColors = {
     success: 'bg-green-50 border-green-300 text-green-800',
     error: 'bg-red-50 border-red-300 text-red-800',
     warning: 'bg-amber-50 border-amber-300 text-amber-800',
@@ -91,19 +108,22 @@ export default function UploadsPage() {
       <div>
         <h1 className="text-2xl font-bold text-slate-900">Upload Excel Files</h1>
         <p className="text-slate-500 mt-1">
-          Upload Microsoft Forms Excel exports (.xlsx). Duplicate files and rows are automatically
-          detected and skipped.
+          Upload Microsoft Forms Excel exports (.xlsx / .xls). Duplicate files and rows are
+          automatically detected and skipped.
         </p>
       </div>
 
-      {/* Upload drop zone */}
+      {/* Drop zone */}
       <div
         className={`border-2 border-dashed rounded-xl p-12 text-center transition-colors cursor-pointer ${
           dragOver
             ? 'border-blue-400 bg-blue-50'
             : 'border-slate-300 bg-white hover:border-blue-300 hover:bg-slate-50'
         }`}
-        onDragOver={(e) => { e.preventDefault(); setDragOver(true) }}
+        onDragOver={(e) => {
+          e.preventDefault()
+          setDragOver(true)
+        }}
         onDragLeave={() => setDragOver(false)}
         onDrop={onDrop}
         onClick={() => fileInputRef.current?.click()}
@@ -118,29 +138,60 @@ export default function UploadsPage() {
         {uploading ? (
           <div className="flex flex-col items-center gap-3">
             <div className="w-10 h-10 border-4 border-blue-500 border-t-transparent rounded-full animate-spin" />
-            <p className="text-slate-600 font-medium">Processing file...</p>
+            <p className="text-slate-600 font-medium">Processing file&hellip;</p>
           </div>
         ) : (
           <div className="flex flex-col items-center gap-3">
-            <div className="w-14 h-14 bg-blue-100 rounded-full flex items-center justify-center text-blue-600 text-2xl">
+            <div className="w-14 h-14 bg-blue-100 rounded-full flex items-center justify-center text-blue-600 text-3xl select-none">
               &#8679;
             </div>
             <div>
-              <p className="text-slate-700 font-semibold">Drop an Excel file here, or click to browse</p>
+              <p className="text-slate-700 font-semibold">
+                Drop an Excel file here, or click to browse
+              </p>
               <p className="text-slate-400 text-sm mt-1">Supports .xlsx and .xls files</p>
             </div>
           </div>
         )}
       </div>
 
-      {/* Message */}
-      {message && (
-        <div className={`border rounded-lg px-4 py-3 text-sm ${msgColors[message.type]}`}>
-          {message.text}
+      {/* Alert banner */}
+      {alert && (
+        <div className={`border rounded-lg px-4 py-3 text-sm ${alertColors[alert.type]}`}>
+          {alert.text}
         </div>
       )}
 
-      {/* Upload history */}
+      {/* Row-error details panel – collapsible */}
+      {lastResult && lastResult.row_errors.length > 0 && (
+        <div className="bg-white rounded-xl shadow-sm border border-amber-200 overflow-hidden">
+          <button
+            onClick={() => setErrorsExpanded((v) => !v)}
+            className="w-full flex items-center justify-between px-6 py-4 text-left hover:bg-amber-50 transition-colors"
+          >
+            <span className="font-semibold text-amber-800">
+              {lastResult.row_errors.length} row error
+              {lastResult.row_errors.length !== 1 ? 's' : ''} detected
+              {lastResult.row_errors.length >= 50 ? ' (first 50 shown)' : ''}
+            </span>
+            <span className="text-amber-600 text-sm font-medium">
+              {errorsExpanded ? '▲ Hide' : '▼ Show'}
+            </span>
+          </button>
+
+          {errorsExpanded && (
+            <ul className="divide-y divide-slate-100 max-h-72 overflow-y-auto">
+              {lastResult.row_errors.map((msg, i) => (
+                <li key={i} className="px-6 py-2 text-xs font-mono text-red-700 bg-red-50">
+                  {msg}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+
+      {/* Upload history table */}
       <div className="bg-white rounded-xl shadow-sm overflow-hidden">
         <div className="px-6 py-4 border-b border-slate-100">
           <h2 className="text-lg font-semibold text-slate-800">Upload History</h2>
@@ -166,13 +217,25 @@ export default function UploadsPage() {
                     <td className="px-6 py-3 font-medium text-slate-800 max-w-xs truncate">
                       {u.filename}
                     </td>
-                    <td className="px-6 py-3 text-slate-500">
+                    <td className="px-6 py-3 text-slate-500 whitespace-nowrap">
                       {new Date(u.uploaded_at).toLocaleString()}
                     </td>
                     <td className="px-6 py-3 text-right text-slate-600">{u.rows_total}</td>
-                    <td className="px-6 py-3 text-right text-green-600 font-medium">{u.rows_inserted}</td>
-                    <td className="px-6 py-3 text-right text-amber-600">{u.rows_skipped_duplicates}</td>
-                    <td className="px-6 py-3 text-right text-red-500">{u.rows_failed}</td>
+                    <td className="px-6 py-3 text-right text-green-600 font-medium">
+                      {u.rows_inserted}
+                    </td>
+                    <td className="px-6 py-3 text-right text-amber-600">
+                      {u.rows_skipped_duplicates}
+                    </td>
+                    <td className="px-6 py-3 text-right">
+                      <span
+                        className={
+                          u.rows_failed > 0 ? 'text-red-500 font-medium' : 'text-slate-400'
+                        }
+                      >
+                        {u.rows_failed}
+                      </span>
+                    </td>
                   </tr>
                 ))}
               </tbody>

@@ -1,10 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
-import { hashFile, parseExcelBuffer, computeDedupeKey } from '@/lib/excel'
+import { hashFile, parseExcelBuffer } from '@/lib/excel'
 import { resolveAht } from '@/lib/aht'
 
 export const runtime = 'nodejs'
 export const maxDuration = 60
+
+/** Maximum number of row-level error messages returned to the caller. */
+const MAX_ROW_ERRORS = 50
 
 export async function POST(req: NextRequest) {
   try {
@@ -25,7 +28,7 @@ export async function POST(req: NextRequest) {
       )
     }
 
-    // File-level deduplication
+    // ── File-level deduplication ─────────────────────────────────────────
     const hash = hashFile(buffer)
     const existing = await prisma.upload.findUnique({ where: { hash } })
     if (existing) {
@@ -39,48 +42,32 @@ export async function POST(req: NextRequest) {
       )
     }
 
-    // Parse Excel
-    const { rows, errors: parseErrors } = parseExcelBuffer(buffer)
+    // ── Parse Excel ──────────────────────────────────────────────────────
+    const { rows, rowErrors, totalRows } = parseExcelBuffer(buffer)
 
-    // Create upload record
+    // Seed the error accumulator with parse-phase failures (capped at MAX)
+    const allRowErrors: string[] = rowErrors
+      .slice(0, MAX_ROW_ERRORS)
+      .map((e) => e.message)
+
+    // Create the upload record; rows_failed starts with parse-phase failures
     const upload = await prisma.upload.create({
       data: {
         filename,
         hash,
-        rows_total: rows.length,
+        rows_total: totalRows,
         rows_inserted: 0,
         rows_skipped_duplicates: 0,
-        rows_failed: parseErrors.length,
+        rows_failed: rowErrors.length,
       },
     })
 
     let inserted = 0
     let skipped = 0
-    let failed = parseErrors.length
+    let failed = rowErrors.length
 
-    // Process rows
+    // ── Insert rows ──────────────────────────────────────────────────────
     for (const row of rows) {
-      if (!row.completed_at) {
-        failed++
-        continue
-      }
-
-      const dedupeKey = computeDedupeKey(
-        row.submitter_email,
-        row.completed_at,
-        row.case_ref,
-        row.colleague
-      )
-
-      const completedDate = new Date(
-        Date.UTC(
-          row.completed_at.getUTCFullYear(),
-          row.completed_at.getUTCMonth(),
-          row.completed_at.getUTCDate()
-        )
-      )
-      const completedHour = row.completed_at.getUTCHours()
-
       try {
         await prisma.caseEvent.create({
           data: {
@@ -94,16 +81,17 @@ export async function POST(req: NextRequest) {
             submitter_name: row.submitter_name,
             submitter_email: row.submitter_email,
             completed_at: row.completed_at,
-            completed_date: completedDate,
-            completed_hour: completedHour,
+            // completed_date is a Prisma Date scalar – pass as UTC midnight
+            completed_date: new Date(row.completed_date + 'T00:00:00.000Z'),
+            completed_hour: row.completed_hour,
             source_upload_id: upload.id,
-            dedupe_key: dedupeKey,
+            dedupe_key: row.dedupe_key,
             raw_row_json: row.raw as object,
           },
         })
         inserted++
       } catch (e: unknown) {
-        // Unique constraint violation = duplicate row
+        // P2002 = unique constraint violation → row-level duplicate
         if (
           e instanceof Error &&
           'code' in e &&
@@ -112,14 +100,19 @@ export async function POST(req: NextRequest) {
           skipped++
         } else {
           failed++
+          if (allRowErrors.length < MAX_ROW_ERRORS) {
+            allRowErrors.push(
+              `DB insert error: ${e instanceof Error ? e.message : String(e)}`
+            )
+          }
         }
       }
     }
 
-    // Pre-warm AHT to ensure it's cached for subsequent metric queries
+    // Pre-warm AHT cache for subsequent metric queries
     await resolveAht(null, null)
 
-    // Update upload record with final counts
+    // Finalise the upload record with true counts
     const updatedUpload = await prisma.upload.update({
       where: { id: upload.id },
       data: {
@@ -132,7 +125,14 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({
       success: true,
       upload: updatedUpload,
-      parse_errors: parseErrors,
+      summary: {
+        rows_total: totalRows,
+        rows_inserted: inserted,
+        rows_skipped_duplicates: skipped,
+        rows_failed: failed,
+      },
+      // Up to MAX_ROW_ERRORS messages (parse failures + DB failures combined)
+      row_errors: allRowErrors,
     })
   } catch (e) {
     console.error('Upload error:', e)
