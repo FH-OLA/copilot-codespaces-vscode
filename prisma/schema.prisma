@@ -1,0 +1,67 @@
+// Redaction Productivity Dashboard - Prisma Schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Upload {
+  id                      String      @id @default(uuid())
+  filename                String
+  uploaded_at             DateTime    @default(now())
+  hash                    String      @unique
+  rows_total              Int         @default(0)
+  rows_inserted           Int         @default(0)
+  rows_skipped_duplicates Int         @default(0)
+  rows_failed             Int         @default(0)
+  case_events             CaseEvent[]
+
+  @@map("uploads")
+}
+
+model CaseEvent {
+  id               String   @id @default(uuid())
+  case_ref         String?
+  workstream       String?
+  task             String?
+  category         String?
+  status           String?
+  team_manager     String?
+  colleague        String?
+  submitter_name   String?
+  submitter_email  String?
+  completed_at     DateTime
+  completed_date   DateTime @db.Date
+  completed_hour   Int
+  source_upload_id String
+  dedupe_key       String   @unique
+  raw_row_json     Json?
+
+  upload Upload @relation(fields: [source_upload_id], references: [id])
+
+  @@index([completed_date])
+  @@index([completed_hour])
+  @@index([colleague])
+  @@index([category])
+  @@index([workstream])
+  @@map("case_events")
+}
+
+model AhtTarget {
+  id          String   @id @default(uuid())
+  category    String
+  workstream  String?
+  aht_minutes Int
+  is_active   Boolean  @default(true)
+  notes       String?
+  created_at  DateTime @default(now())
+  updated_at  DateTime @updatedAt
+
+  @@index([category])
+  @@index([is_active])
+  @@map("aht_targets")
+}
